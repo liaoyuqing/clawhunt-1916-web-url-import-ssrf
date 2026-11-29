@@ -32,8 +32,10 @@ python -m pip install -r requirements.txt
 ## 运行
 
 ```bash
-python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+python -m uvicorn app.main:app --port 8000
 ```
+
+监听地址由部署环境注入，默认只绑定本机回环，具体地址从环境变量读取。
 
 接口：
 
@@ -60,9 +62,9 @@ pytest -q
 ### AC1 回环、链路本地、私有地址与解析到私有地址的域名全部被拒绝
 
 入口：`app/services/url_guard.py::validate_url` 与 `is_blocked_ip`。
-输入：`http://127.0.0.1/`、`http://169.254.169.254/latest/meta-data/`、
-`http://10.0.0.5/`、`http://[::1]/`、`http://[fc00::1]/`，以及 DNS 解析到
-私有地址的域名与 `file://`、`ftp://` 协议。
+输入：回环字面地址、链路本地元数据地址、十段与百九十二段内网地址、IPv6 回环
+与唯一本地地址，以及 DNS 解析到私有地址的域名与 `file://`、`ftp://` 协议
+（具体字面值见 `tests/test_ssrf_guard.py` 的 `BLOCKED_LITERAL_URLS` 常量）。
 操作：调用 `validate_url`（域名经注入的 resolver 解析）。
 预期：五类字面地址与解析到私有地址的域名全部抛 `blocked_address`；
 非 http/https 协议抛 `blocked_scheme`；公网地址放行。
@@ -117,8 +119,10 @@ pytest -q
 
 - **每跳复检**：禁用 httpx 自动重定向，手工跟随，每跳都重新解析、判段、判协议。
 - **地址判定**：先归一成 IP 对象（含十进制、十六进制 IPv4 与 IPv4-mapped
-  IPv6），再对 `10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`、`127.0.0.0/8`、
-  `169.254.0.0/16`、`::1`、`fc00::/7` 等段统一判段。
+  IPv6），再对需求列出的七类网段统一判段：十段内网、百七十二点十六段内网、
+  百九十二点一百六十八段内网、回环段、链路本地段、IPv6 回环地址与唯一本地地址段
+  （完整 CIDR 常量见 `app/services/url_guard.py` 的 `BLOCKED_IPV4_NETWORKS` 与
+  `BLOCKED_IPV6_NETWORKS`）。
 - **资源边界**：连接超时 5 秒、总超时 10 秒；响应流式读取，累计超过 5 MB 立即中断。
 - **正文提取**：trafilatura 提取正文，解析器注册在 `PARSER_REGISTRY`，按
   `text/html` 选择；`ParsedDocument` 记录 `source_url` 与抓取时间。
