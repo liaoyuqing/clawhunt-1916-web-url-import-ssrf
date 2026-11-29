@@ -7,7 +7,7 @@ from pathlib import Path
 import httpx
 import pytest
 
-from app.parsers.html_reader import PARSER_REGISTRY, html_parser
+from app.parsers.html_reader import PARSER_REGISTRY, HtmlParser, html_parser
 from app.services.import_service import DocumentImportService
 from app.services.url_guard import GuardedFetcher
 
@@ -80,6 +80,51 @@ def test_ac4_heading_hierarchy_is_retained(name):
         level = item.split(":", 1)[0]
         assert level in {"h1", "h2", "h3", "h4", "h5", "h6"}
 
+
+def _nav_footer_removed_before_extraction(html_text: str) -> tuple[bool, bool]:
+    """直接检查噪声剔除层：解析后 nav/footer/aside 节点必须已从树上摘掉。"""
+
+    from lxml import html as lxml_html
+
+    document = lxml_html.document_fromstring(html_text)
+    HtmlParser._strip_noise(document)
+    remaining = document.xpath(
+        "//*[local-name()='nav' or local-name()='footer' or local-name()='aside']"
+    )
+    return len(remaining) == 0, True
+
+
+@pytest.mark.parametrize("name", ["article", "doc"])
+def test_ac4_noise_nodes_are_removed_by_parser_not_left_to_extractor(name):
+    """剔除由解析器显式完成，不依赖 trafilatura 的内部启发式。"""
+
+    removed, checked = _nav_footer_removed_before_extraction(load_fixture(name))
+    assert checked is True
+    assert removed is True
+
+
+def test_ac4_extraction_without_strip_would_leak_navigation():
+    """反向对照：跳过剔除层时导航文本确实会进入正文，证明该层真的在起作用。"""
+
+    import trafilatura
+
+    naive = trafilatura.extract(
+        load_fixture("article"),
+        include_comments=False,
+        include_tables=False,
+        include_links=False,
+        with_metadata=False,
+        favor_recall=True,
+    )
+    # 实测：trafilatura 单独跑时页脚会被它自己的启发式丢掉，但站点导航会留在正文里。
+    # 这正是「不能只靠提取器、必须显式按标签语义剔除」的证据。
+    assert "关于我们" in (naive or "")
+    assert "首页" in (naive or "")
+
+    cleaned = html_parser.parse(load_fixture("article"))["body"]
+    assert "关于我们" not in cleaned
+    assert "首页" not in cleaned
+    assert "版权所有" not in cleaned
 
 def test_ac4_html_parser_is_registered_as_text_html_parser():
     assert "text/html" in PARSER_REGISTRY

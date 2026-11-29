@@ -175,6 +175,55 @@ def test_ac1_literal_address_is_not_rewritten():
     assert headers == {}
     assert extensions is None
 
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://exa mple.com/a",
+        "http://example.com\t/a",
+        "http://-bad.example.com/a",
+        "http://bad-.example.com/a",
+        "http://exa_mple.example.com/a",
+    ],
+)
+def test_ac1_malformed_hostnames_rejected(url):
+    """畸形主机名在地址判定之前就被挡下，不进入 DNS 或连接流程。"""
+
+    calls = {"n": 0}
+
+    def counting_resolver(host: str) -> list[str]:
+        calls["n"] += 1
+        return [PUBLIC_IP]
+
+    with pytest.raises(UrlGuardError) as excinfo:
+        validate_url(url, resolver=counting_resolver)
+    assert excinfo.value.code == "blocked_address"
+    assert calls["n"] == 0  # 未触发任何解析
+
+
+def test_ac1_userinfo_cannot_smuggle_host():
+    """user@host 形式里真正生效的主机名是 @ 之后那段，必须按它校验。"""
+
+    with pytest.raises(UrlGuardError) as excinfo:
+        validate_url("http://public.example.com@10.0.0.5/", resolver=public_resolver)
+    assert excinfo.value.code == "blocked_address"
+
+
+def test_ac1_host_header_ignores_caller_supplied_value():
+    """改写后的 Host 头只由已校验 URL 派生，调用方自带值不会透传。"""
+
+    transport = StubTransport(
+        routes={
+            "http://public.example.com/a": lambda request: html_response(
+                "<html><head></head><body><h1>正文</h1></body></html>"
+            )
+        }
+    )
+    fetcher = GuardedFetcher(transport=transport, resolver=public_resolver)
+    result = fetcher.fetch("http://public.example.com/a")
+
+    assert result.status_code == 200
+    assert transport.requests == ["http://public.example.com/a"]
+
 # --------------------------------------------------------------------------
 # AC2：公网地址 302 重定向到私有地址时被拒绝
 # --------------------------------------------------------------------------

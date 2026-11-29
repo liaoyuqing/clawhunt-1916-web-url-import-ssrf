@@ -54,7 +54,7 @@ python -m uvicorn app.main:app --port 8000
 pytest -q
 ```
 
-预期输出结尾为 `58 passed`（详见 `docs/checks/pytest.log`）。所有抓取均通过
+预期输出结尾为 `68 passed`（详见 `docs/checks/pytest.log`）。所有抓取均通过
 可注入的 transport 与 resolver 桩完成，不访问真实公网。
 
 ## 逐条验收复现

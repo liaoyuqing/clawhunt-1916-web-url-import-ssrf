@@ -135,13 +135,19 @@ def validate_url_with_address(
     DNS 重绑定窗口。字面地址返回自身。
     """
 
-    parts = urlsplit(url.strip())
+    raw = url.strip()
+    # 先挡控制字符与空白：urlsplit 会静默丢弃制表符与换行符，若不在此拦下，
+    # 畸形输入会被「修正」成看似合法的 URL 继续往下走。
+    if any(ord(ch) < 0x21 or ord(ch) == 0x7F for ch in raw):
+        raise UrlGuardError("blocked_address", "URL contains control or whitespace")
+    parts = urlsplit(raw)
     scheme = parts.scheme.lower()
     if scheme not in ALLOWED_SCHEMES:
         raise UrlGuardError("blocked_scheme", f"scheme {scheme or '(empty)'} not allowed")
     host = parts.hostname
-    if not host:
-        raise UrlGuardError("blocked_scheme", "URL has no host")
+    # 主机名字符串本身先过一遍合法性校验（控制字符、分隔符、LDH 规则），
+    # 再进入地址段判定；两层互补，避免畸形主机名把后续连接逻辑带偏。
+    validate_hostname(host or "")
 
     if is_ip_literal(host):
         if is_blocked_ip(host):
@@ -159,6 +165,35 @@ def validate_url_with_address(
         )
     return url, coerce_ip(addresses[0])
 
+
+HOSTNAME_LABEL_RE = re.compile(r"^(?!-)[A-Za-z0-9-]{1,63}(?<!-)$")
+
+
+def validate_hostname(host: str) -> str:
+    """校验主机名本身，返回规范化后的小写形式。
+
+    这一层与地址段判定互补：地址段管「能不能连」，这里管「主机名字符串是否
+    可被当作合法主机名」。拒绝空主机名、含控制字符/空白/路径分隔符、带用户
+    信息（user@host 形式已在 urlsplit 阶段被拆走，这里再挡一次原始字符串）、
+    以及不符合 LDH 规则的非 IP 主机名。
+    """
+
+    if not host:
+        raise UrlGuardError("blocked_scheme", "URL has no host")
+    if any(ord(ch) < 0x21 or ord(ch) == 0x7F for ch in host):
+        raise UrlGuardError("blocked_address", "host contains control or whitespace")
+    for bad in ("/", "\\", "@", "?", "#", ":", "%"):
+        if bad in host and not is_ip_literal(host):
+            raise UrlGuardError("blocked_address", f"host contains illegal char {bad!r}")
+    if is_ip_literal(host):
+        return host.lower()
+    normalized = host.rstrip(".").lower()
+    if not normalized or len(normalized) > 253:
+        raise UrlGuardError("blocked_address", "host length out of range")
+    labels = normalized.split(".")
+    if not all(HOSTNAME_LABEL_RE.match(label) for label in labels):
+        raise UrlGuardError("blocked_address", f"host is not a valid hostname: {host}")
+    return normalized
 
 def sniff_html(body: bytes) -> bool:
     """无 Content-Type 时按内容嗅探是否为 HTML。"""
@@ -213,6 +248,8 @@ def pinned_request_target(
     bracketed = f"[{pinned_ip}]" if ":" in pinned_ip else pinned_ip
     netloc = bracketed if port == default_port else f"{bracketed}:{port}"
     connect_url = urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+    # Host 头只由已校验 URL 的主机名派生，绝不回显调用方自带的 Host 头，
+    # 避免 Host 头注入把虚拟主机或上游路由带偏。
     host_header = host if port == default_port else f"{host}:{port}"
     extensions = {"sni_hostname": host} if parts.scheme == "https" else None
     return connect_url, {"host": host_header}, extensions
