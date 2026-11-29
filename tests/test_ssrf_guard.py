@@ -11,8 +11,10 @@ from app.services.url_guard import (
     UrlGuardError,
     coerce_ip,
     is_blocked_ip,
+    pinned_request_target,
     read_limited,
     validate_url,
+    validate_url_with_address,
 )
 
 PUBLIC_IP = "93.184.216.34"
@@ -22,17 +24,30 @@ def public_resolver(_host: str) -> list[str]:
     return [PUBLIC_IP]
 
 
+def logical_url(request: httpx.Request) -> str:
+    """还原调用方语义上的 URL：连接已钉到 IP，Host 头仍保留原域名。"""
+
+    host = request.headers.get("host") or request.url.host
+    return f"{request.url.scheme}://{host}{request.url.path}"
+
+
 class StubTransport(httpx.BaseTransport):
-    """按 URL 路由返回预设响应，并记录收到的每个请求。"""
+    """按逻辑 URL（Host 头 + 路径）路由返回预设响应，并记录收到的每个请求。
+
+    抓取器把连接钉到已校验 IP，所以桩按 Host 头而不是地址栏还原目标，
+    这同时也能证明 Host 头在改写下未被破坏。
+    """
 
     def __init__(self, routes: dict | None = None, default=None) -> None:
         self.routes = routes or {}
         self.default = default
         self.requests: list[str] = []
+        self.connected_hosts: list[str] = []
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
-        url = str(request.url)
+        url = logical_url(request)
         self.requests.append(url)
+        self.connected_hosts.append(request.url.host)
         handler = self.routes.get(url, self.default)
         if handler is None:
             raise AssertionError(f"unexpected request: {url}")
@@ -112,6 +127,53 @@ def test_ac1_public_literal_and_domain_pass():
     assert validate_url(f"http://{PUBLIC_IP}/", resolver=public_resolver) == f"http://{PUBLIC_IP}/"
     assert validate_url("http://public.example.com/", resolver=public_resolver)
 
+
+# --------------------------------------------------------------------------
+# AC1 附加：DNS 重绑定（TOCTOU）防护
+# --------------------------------------------------------------------------
+def test_ac1_connection_pinned_to_validated_ip_not_reresolved():
+    """校验通过后，实际连接必须落到校验过的 IP；解析器即便改口也影响不到连接。"""
+
+    answers = {"n": 0}
+
+    def flapping_resolver(host: str) -> list[str]:
+        answers["n"] += 1
+        # 第一次（校验时）给公网地址，之后任何一次再解析都给私有地址。
+        return [PUBLIC_IP] if answers["n"] == 1 else ["192.168.1.10"]
+
+    transport = StubTransport(
+        routes={
+            "http://rebind.example.com/page": lambda request: html_response(
+                "<html><head></head><body><h1>公网正文</h1></body></html>"
+            )
+        }
+    )
+    fetcher = GuardedFetcher(transport=transport, resolver=flapping_resolver)
+    result = fetcher.fetch("http://rebind.example.com/page")
+
+    assert result.status_code == 200
+    # 连接目标是校验过的公网 IP，而不是后来解析出的私有地址。
+    assert transport.connected_hosts == [PUBLIC_IP]
+    assert "192.168.1.10" not in transport.connected_hosts
+    # Host 头仍是原始域名，虚拟主机与 SNI 不受影响。
+    assert transport.requests == ["http://rebind.example.com/page"]
+
+
+def test_ac1_pinned_request_target_keeps_host_and_swaps_address():
+    connect_url, headers, extensions = pinned_request_target(
+        "https://public.example.com/a?x=1", PUBLIC_IP
+    )
+    assert connect_url == f"https://{PUBLIC_IP}/a?x=1"
+    assert headers == {"host": "public.example.com"}
+    assert extensions == {"sni_hostname": "public.example.com"}
+
+
+def test_ac1_literal_address_is_not_rewritten():
+    url = f"http://{PUBLIC_IP}/a"
+    connect_url, headers, extensions = pinned_request_target(url, PUBLIC_IP)
+    assert connect_url == url
+    assert headers == {}
+    assert extensions is None
 
 # --------------------------------------------------------------------------
 # AC2：公网地址 302 重定向到私有地址时被拒绝

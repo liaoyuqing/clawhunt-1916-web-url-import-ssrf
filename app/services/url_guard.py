@@ -15,7 +15,7 @@ import re
 import socket
 from dataclasses import dataclass, field
 from typing import Callable, Iterable, Optional, Sequence
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urljoin, urlsplit, urlunsplit
 
 import httpx
 
@@ -121,6 +121,20 @@ def is_blocked_ip(ip_str: str) -> bool:
 def validate_url(url: str, resolver: Resolver = default_resolver) -> str:
     """校验单个 URL，通过则返回规范化后的 URL，否则抛 UrlGuardError。"""
 
+    validate_url_with_address(url, resolver)
+    return url
+
+
+def validate_url_with_address(
+    url: str, resolver: Resolver = default_resolver
+) -> tuple[str, Optional[str]]:
+    """校验 URL 并返回 (url, 用于连接的已校验 IP)。
+
+    返回值里的 IP 是解析阶段就被判定为安全的那一个，调用方必须把它钉到实际
+    连接上（见 pinned_request_target），否则校验与连接之间会留下
+    DNS 重绑定窗口。字面地址返回自身。
+    """
+
     parts = urlsplit(url.strip())
     scheme = parts.scheme.lower()
     if scheme not in ALLOWED_SCHEMES:
@@ -132,7 +146,7 @@ def validate_url(url: str, resolver: Resolver = default_resolver) -> str:
     if is_ip_literal(host):
         if is_blocked_ip(host):
             raise UrlGuardError("blocked_address", f"blocked address {host}")
-        return url
+        return url, coerce_ip(host)
 
     addresses = resolver(host)
     if not addresses:
@@ -143,7 +157,7 @@ def validate_url(url: str, resolver: Resolver = default_resolver) -> str:
             "blocked_address",
             f"{host} resolves to blocked address {blocked[0]}",
         )
-    return url
+    return url, coerce_ip(addresses[0])
 
 
 def sniff_html(body: bytes) -> bool:
@@ -175,6 +189,33 @@ def decode_body(body: bytes, charset: Optional[str]) -> str:
             continue
     return body.decode("utf-8", errors="replace")
 
+
+def pinned_request_target(
+    url: str, pinned_ip: Optional[str]
+) -> tuple[str, dict[str, str], Optional[dict]]:
+    """把请求目标改写成已校验 IP，同时保留 Host 头与 SNI 所需信息。
+
+    这样实际 TCP 连接落到校验通过的那个地址：即使 DNS 在两次解析之间返回不同结果，
+    连接也不会被引到私有网段。重定向后的每一跳都会重新调用本函数。
+    """
+
+    if pinned_ip is None:
+        return url, {}, None
+
+    parts = urlsplit(url)
+    host = parts.hostname or ""
+    if coerce_ip(host) == pinned_ip:
+        # 字面地址本来就直接连该 IP，无需改写。
+        return url, {}, None
+
+    default_port = 443 if parts.scheme == "https" else 80
+    port = parts.port or default_port
+    bracketed = f"[{pinned_ip}]" if ":" in pinned_ip else pinned_ip
+    netloc = bracketed if port == default_port else f"{bracketed}:{port}"
+    connect_url = urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+    host_header = host if port == default_port else f"{host}:{port}"
+    extensions = {"sni_hostname": host} if parts.scheme == "https" else None
+    return connect_url, {"host": host_header}, extensions
 
 def read_limited(response: httpx.Response, max_bytes: int = MAX_BODY_BYTES) -> bytes:
     """流式读取响应体，累计超过上限立即中断，绝不一次性读满。"""
@@ -238,9 +279,15 @@ class GuardedFetcher:
         redirect_chain: list[str] = []
         hops = 0
         while True:
-            # 每一跳（含首跳与重定向后的每跳）都重新执行完整校验。
-            validate_url(current, self.resolver)
-            with client.stream("GET", current) as response:
+            # 每一跳（含首跳与重定向后的每跳）都重新执行完整校验，并把校验时
+            # 通过的那个 IP 钉到本次连接上，消除解析与连接之间的 DNS 重绑定窗口。
+            _, pinned_ip = validate_url_with_address(current, self.resolver)
+            connect_url, pinned_headers, extensions = pinned_request_target(
+                current, pinned_ip
+            )
+            with client.stream(
+                "GET", connect_url, headers=pinned_headers, extensions=extensions
+            ) as response:
                 if response.status_code >= 400:
                     raise UrlGuardError(
                         "upstream_error",

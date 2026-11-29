@@ -54,7 +54,7 @@ python -m uvicorn app.main:app --port 8000
 pytest -q
 ```
 
-预期输出结尾为 `55 passed`（详见 `docs/checks/pytest.log`）。所有抓取均通过
+预期输出结尾为 `58 passed`（详见 `docs/checks/pytest.log`）。所有抓取均通过
 可注入的 transport 与 resolver 桩完成，不访问真实公网。
 
 ## 逐条验收复现
@@ -116,6 +116,12 @@ pytest -q
 `docs/checks/api-status.log`。
 
 ## 实现要点
+
+- **校验即钉地址（防 DNS 重绑定）**：`validate_url_with_address` 返回校验通过的
+  那个 IP，`pinned_request_target` 把请求目标改写成该 IP 并保留原 `Host` 头与
+  `sni_hostname`，实际 TCP 连接必定落在校验过的地址上；DNS 在两次解析之间改口
+  也影响不到连接。
+- **每跳复检**：禁用 httpx 自动重定向，手工跟随，每跳都重新校验并重新钉地址。
 
 - **每跳复检**：禁用 httpx 自动重定向，手工跟随，每跳都重新解析、判段、判协议。
 - **地址判定**：先归一成 IP 对象（含十进制、十六进制 IPv4 与 IPv4-mapped
