@@ -1,0 +1,298 @@
+"""SSRF 防护：URL 校验与受控的重定向跟随。
+
+设计要点：
+- 只放行 http/https；其余协议一律拒绝。
+- 先解析成 IP 对象，再用地址段判断，IPv4 与 IPv6 同一套判定；
+  字面地址（含十进制/十六进制写法）在解析后直接判段，域名则先 DNS 再判段。
+- 禁用 httpx 的自动重定向，手工跟随每一跳，且每一跳都重新执行完整校验。
+- 连接超时 5 秒、总超时 10 秒；响应流式读取，累计超过 5 MB 立即中断。
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import re
+import socket
+from dataclasses import dataclass, field
+from typing import Callable, Iterable, Optional, Sequence
+from urllib.parse import urljoin, urlsplit
+
+import httpx
+
+ALLOWED_SCHEMES = ("http", "https")
+MAX_REDIRECTS = 3
+MAX_BODY_BYTES = 5 * 1024 * 1024
+CONNECT_TIMEOUT_SECONDS = 5.0
+TOTAL_TIMEOUT_SECONDS = 10.0
+
+BLOCKED_IPV4_NETWORKS = (
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "127.0.0.0/8",
+    "169.254.0.0/16",
+    "0.0.0.0/8",
+)
+BLOCKED_IPV6_NETWORKS = (
+    "::1/128",
+    "fc00::/7",
+    "fe80::/10",
+)
+
+_BLOCKED_V4 = [ipaddress.ip_network(net) for net in BLOCKED_IPV4_NETWORKS]
+_BLOCKED_V6 = [ipaddress.ip_network(net) for net in BLOCKED_IPV6_NETWORKS]
+
+Resolver = Callable[[str], Sequence[str]]
+
+
+class UrlGuardError(Exception):
+    """地址校验或抓取阶段被拒绝时抛出，code 用于映射 HTTP 状态码。"""
+
+    def __init__(self, code: str, detail: str = "") -> None:
+        self.code = code
+        self.detail = detail
+        super().__init__(f"{code}: {detail}" if detail else code)
+
+
+ERROR_HTTP_STATUS = {
+    "blocked_address": 400,
+    "blocked_scheme": 400,
+    "too_many_redirects": 400,
+    "too_large": 413,
+    "unsupported_type": 415,
+    "upstream_error": 502,
+    "dns_failure": 502,
+}
+
+
+def default_resolver(hostname: str) -> list[str]:
+    """真实 DNS 解析。返回去重后的地址列表。"""
+
+    try:
+        infos = socket.getaddrinfo(hostname, None)
+    except OSError as exc:  # noqa: PERF203 - 明确区分解析失败
+        raise UrlGuardError("dns_failure", f"cannot resolve {hostname}: {exc}") from exc
+    return sorted({info[4][0] for info in infos})
+
+
+def coerce_ip(host: str) -> Optional[str]:
+    """把 IPv4/IPv6 字面量（含十进制、十六进制写法）归一成标准地址字符串。"""
+
+    try:
+        return str(ipaddress.ip_address(host))
+    except ValueError:
+        pass
+    try:
+        return str(ipaddress.ip_address(int(host, 0)))
+    except (ValueError, OverflowError):
+        return None
+
+
+def is_ip_literal(host: str) -> bool:
+    if ":" in host:
+        return True
+    if re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", host):
+        return True
+    if re.fullmatch(r"[0-9a-fA-FxX]+", host):
+        return True
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        return False
+
+
+def is_blocked_ip(ip_str: str) -> bool:
+    """判断单个 IP 是否落在被禁地址段内。无法解析的地址按不安全处理。"""
+
+    ip = coerce_ip(ip_str)
+    if ip is None:
+        return True
+    addr = ipaddress.ip_address(ip)
+    if addr.version == 4:
+        return any(addr in net for net in _BLOCKED_V4)
+    # IPv4-mapped IPv6（如 ::ffff:127.0.0.1）要按内层 IPv4 再判一次。
+    mapped = getattr(addr, "ipv4_mapped", None)
+    if mapped is not None:
+        return any(mapped in net for net in _BLOCKED_V4)
+    return any(addr in net for net in _BLOCKED_V6)
+
+
+def validate_url(url: str, resolver: Resolver = default_resolver) -> str:
+    """校验单个 URL，通过则返回规范化后的 URL，否则抛 UrlGuardError。"""
+
+    parts = urlsplit(url.strip())
+    scheme = parts.scheme.lower()
+    if scheme not in ALLOWED_SCHEMES:
+        raise UrlGuardError("blocked_scheme", f"scheme {scheme or '(empty)'} not allowed")
+    host = parts.hostname
+    if not host:
+        raise UrlGuardError("blocked_scheme", "URL has no host")
+
+    if is_ip_literal(host):
+        if is_blocked_ip(host):
+            raise UrlGuardError("blocked_address", f"blocked address {host}")
+        return url
+
+    addresses = resolver(host)
+    if not addresses:
+        raise UrlGuardError("dns_failure", f"no address returned for {host}")
+    blocked = [addr for addr in addresses if is_blocked_ip(addr)]
+    if blocked:
+        raise UrlGuardError(
+            "blocked_address",
+            f"{host} resolves to blocked address {blocked[0]}",
+        )
+    return url
+
+
+def sniff_html(body: bytes) -> bool:
+    """无 Content-Type 时按内容嗅探是否为 HTML。"""
+
+    head = body[:8192].decode("utf-8", errors="replace").lower()
+    return any(
+        marker in head
+        for marker in ("<!doctype html", "<html", "<body", "<head", "<article")
+    )
+
+
+def parse_charset(content_type: Optional[str]) -> Optional[str]:
+    if not content_type:
+        return None
+    match = re.search(r"""charset\s*=\s*["']?([\w.-]+)""", content_type, re.IGNORECASE)
+    return match.group(1) if match else None
+
+
+def decode_body(body: bytes, charset: Optional[str]) -> str:
+    candidates = [charset] if charset else []
+    candidates.extend(["utf-8", "gb18030", "latin-1"])
+    for enc in candidates:
+        if not enc:
+            continue
+        try:
+            return body.decode(enc)
+        except (LookupError, UnicodeDecodeError):
+            continue
+    return body.decode("utf-8", errors="replace")
+
+
+def read_limited(response: httpx.Response, max_bytes: int = MAX_BODY_BYTES) -> bytes:
+    """流式读取响应体，累计超过上限立即中断，绝不一次性读满。"""
+
+    chunks: list[bytes] = []
+    total = 0
+    for chunk in response.iter_bytes():
+        total += len(chunk)
+        if total > max_bytes:
+            raise UrlGuardError("too_large", f"response exceeds {max_bytes} bytes")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+@dataclass
+class FetchResult:
+    """一次受控抓取的结果，只保留解析需要的信息。"""
+
+    final_url: str
+    status_code: int
+    content_type: Optional[str]
+    charset: Optional[str]
+    body: bytes
+    redirect_chain: list[str] = field(default_factory=list)
+
+    def text(self) -> str:
+        return decode_body(self.body, self.charset)
+
+
+class GuardedFetcher:
+    """手工跟随重定向的抓取器，transport 与 resolver 均可注入以便测试。"""
+
+    def __init__(
+        self,
+        transport: Optional[httpx.BaseTransport] = None,
+        resolver: Optional[Resolver] = None,
+        client: Optional[httpx.Client] = None,
+    ) -> None:
+        self.transport = transport
+        self.resolver = resolver or default_resolver
+        self._client = client
+
+    def _ensure_client(self) -> httpx.Client:
+        if self._client is None:
+            timeout = httpx.Timeout(
+                connect=CONNECT_TIMEOUT_SECONDS,
+                read=TOTAL_TIMEOUT_SECONDS,
+                write=TOTAL_TIMEOUT_SECONDS,
+                pool=TOTAL_TIMEOUT_SECONDS,
+            )
+            self._client = httpx.Client(
+                transport=self.transport,
+                follow_redirects=False,
+                timeout=timeout,
+            )
+        return self._client
+
+    def fetch(self, url: str) -> FetchResult:
+        client = self._ensure_client()
+        current = url
+        redirect_chain: list[str] = []
+        hops = 0
+        while True:
+            # 每一跳（含首跳与重定向后的每跳）都重新执行完整校验。
+            validate_url(current, self.resolver)
+            with client.stream("GET", current) as response:
+                if response.status_code >= 400:
+                    raise UrlGuardError(
+                        "upstream_error",
+                        f"upstream returned {response.status_code} for {current}",
+                    )
+                if response.is_redirect:
+                    location = response.headers.get("location")
+                    if not location:
+                        raise UrlGuardError("too_many_redirects", "redirect without Location")
+                    if hops >= MAX_REDIRECTS:
+                        raise UrlGuardError(
+                            "too_many_redirects",
+                            f"more than {MAX_REDIRECTS} redirects",
+                        )
+                    current = urljoin(current, location)
+                    redirect_chain.append(current)
+                    hops += 1
+                    continue
+
+                content_type = response.headers.get("content-type")
+                if content_type is None:
+                    body = read_limited(response)
+                    if not sniff_html(body):
+                        raise UrlGuardError(
+                            "unsupported_type",
+                            "missing Content-Type and content is not HTML",
+                        )
+                else:
+                    mimetype = content_type.split(";", 1)[0].strip().lower()
+                    if mimetype != "text/html":
+                        raise UrlGuardError(
+                            "unsupported_type",
+                            f"content type {mimetype!r} not allowed",
+                        )
+                    body = read_limited(response)
+
+                return FetchResult(
+                    final_url=current,
+                    status_code=response.status_code,
+                    content_type=content_type,
+                    charset=parse_charset(content_type),
+                    body=body,
+                    redirect_chain=redirect_chain,
+                )
+
+    def close(self) -> None:
+        if self._client is not None:
+            self._client.close()
+            self._client = None
+
+    def __enter__(self) -> "GuardedFetcher":
+        return self
+
+    def __exit__(self, *exc_info) -> None:
+        self.close()

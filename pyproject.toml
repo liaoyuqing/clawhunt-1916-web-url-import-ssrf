@@ -1,0 +1,13 @@
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kb-url-import"
+version = "1.0.0"
+description = "会员空间平台知识库：网页正文提取与 URL 导入（含 SSRF 防护）"
+requires-python = ">=3.11"
